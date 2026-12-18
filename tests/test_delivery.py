@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from agent.examples import example_store
 from agent.model import ChatModel, ModelConfig, ModelError
 from agent.storage import Store
 
@@ -78,13 +79,28 @@ class DeliveryTests(unittest.TestCase):
             self.assertIn("独立会话", cli("list"))
             self.assertEqual(cli("history", session), "")
 
+    def test_existing_demo_database_keeps_todos_and_reminder_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.sqlite3"
+            old = Store(path)
+            session = old.new_session("local", "legacy")
+            with old.connect(True) as db:
+                db.execute("ALTER TABLE sessions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE sessions SET stale=2 WHERE id=?", (session,))
+                db.execute("CREATE TABLE todos (id TEXT PRIMARY KEY, session_id TEXT, title TEXT, status TEXT)")
+                db.execute("INSERT INTO todos VALUES ('old-note', ?, '旧待办', 'open')", (session,))
+            reopened = example_store(path)
+            with reopened.connect() as db:
+                self.assertEqual(db.execute("SELECT stale FROM sessions WHERE id=?", (session,)).fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT title FROM todos WHERE session_id=?", (session,)).fetchone()[0], "旧待办")
+
 
 WORKER = """
 import asyncio, json, sys
 from pathlib import Path
 from agent.runtime import Runtime
 from agent.storage import Store
-from agent.tools import default_registry
+from agent.tools import Registry
 from tests.helpers import final
 db, session, name, markers = sys.argv[1:]
 class Fake:
@@ -97,7 +113,7 @@ class Fake:
         else:
             assert 'first reply' in str(json.loads(messages[-1]['content'])['recent'])
         return final(name+' reply')
-reply = asyncio.run(Runtime(Store(db), Fake(), default_registry()).run('A', session, name))
+reply = asyncio.run(Runtime(Store(db), Fake(), Registry()).run('A', session, name))
 print(reply.text)
 """
 

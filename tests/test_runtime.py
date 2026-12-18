@@ -4,13 +4,14 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
 from agent.model import ModelError
-from agent.runtime import Runtime
-from agent.storage import LeaseError, SessionError, Store
-from agent.tools import Tool, default_registry
+from agent.examples import default_registry, example_runtime, example_store, pending_todo
+from agent.storage import LeaseError, SessionError
+from agent.tools import Tool
 from tests.helpers import Script, action, confirm_last, final
 
 
@@ -19,12 +20,12 @@ class RuntimeFixture:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "test.sqlite3"
-        self.store = Store(self.path)
+        self.store = example_store(self.path)
         self.session = self.store.new_session("A", "test")
 
     def runtime(self, model, **options):
         tools = options.pop("registry", default_registry(today=date(2026, 12, 18)))
-        return Runtime(self.store, model, tools, **options)
+        return example_runtime(self.store, model, tools, **options)
 
     async def run_script(self, text, *steps, session=None, **options):
         model = Script(*steps)
@@ -33,7 +34,7 @@ class RuntimeFixture:
 
     def pending(self):
         with self.store.connect() as db:
-            row = self.store.pending(db, self.session)
+            row = pending_todo(db, self.session)
             return 0 if row is None else row["total"]
 
     def stale(self):
@@ -86,7 +87,7 @@ class RuntimeTests(RuntimeFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(model.calls[1]["current_steps"][0]["receipt"]["ok"])
 
     async def test_rt05_tool_failure_is_observed(self):
-        def explode(args, db, session):
+        def explode(args, context):
             raise RuntimeError("private stack")
         registry = default_registry()
         registry.register(Tool("broken", "test", {"type": "object", "properties": {}, "required": []}, explode))
@@ -177,7 +178,7 @@ class RuntimeTests(RuntimeFixture, unittest.IsolatedAsyncioTestCase):
         await self.add()
         foreign = self.store.new_session("A", "周报会话")
         await self.run_script("添加待办 周报", action("todo", action="add", title="周报"), confirm_last, session=foreign)
-        self.store = Store(self.path)
+        self.store = example_store(self.path)
         reply, model = await self.run_script("查待办", action("todo", action="list"), confirm_last, session=foreign)
         self.assertIn("周报", reply.text)
         self.assertNotIn("带伞", repr(model.calls))
@@ -257,14 +258,14 @@ class RuntimeTests(RuntimeFixture, unittest.IsolatedAsyncioTestCase):
         original = registry.tools["todo"]
         attempts = []
 
-        def fail_first(args, db, session):
-            data = original.run(args, db, session)
+        def fail_first(args, context):
+            data = original.run(args, context)
             attempts.append(data)
             if len(attempts) == 1:
                 raise RuntimeError("injected after write, before commit")
             return data
 
-        registry.tools["todo"] = Tool(original.name, original.description, original.schema, fail_first)
+        registry.tools["todo"] = replace(original, run=fail_first)
         add = action("todo", action="add", title="带伞")
         reply, model = await self.run_script("添加待办带伞", add, add, add, confirm_last, registry=registry)
         self.assertEqual((reply.executions, self.pending()), (2, 1))

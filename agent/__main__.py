@@ -6,9 +6,8 @@ from datetime import date
 from pathlib import Path
 
 from .model import ChatModel, ModelConfig, ModelError
-from .runtime import Runtime
-from .storage import SessionError, Store, encode
-from .tools import default_registry
+from .examples import default_registry, example_runtime, example_store
+from .storage import SessionError, encode
 
 
 def parser():
@@ -60,7 +59,7 @@ async def chat(args, runtime):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        store = Store(args.db)
+        store = example_store(args.db)
         if args.command == "new":
             print(store.new_session(args.user, args.title))
         elif args.command == "list":
@@ -76,7 +75,7 @@ def main(argv=None):
             with store.connect() as db:
                 store.verify(db, args.user, args.session)
             config = ModelConfig.load(args.env)
-            runtime = Runtime(store, ChatModel(config), default_registry(args.weather, args.today),
+            runtime = example_runtime(store, ChatModel(config), default_registry(args.weather, args.today),
                               budget=args.budget, recent_turns=args.recent_turns, secrets=(config.key,))
             if args.command == "ask":
                 reply = asyncio.run(runtime.run(args.user, args.session, args.question))

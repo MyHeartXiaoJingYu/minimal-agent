@@ -31,44 +31,23 @@ def parse(raw):
 RESULT_CLAIM = re.compile(
     r"(?:已|成功|刚刚|已经|帮你|为你).{0,10}(?:添加|新增|完成|写入|保存|记录|查到|计算)|"
     r"(?:添加|新增|记录|保存|写入|计算|查询|执行).{0,10}(?:成功|失败|完毕)|"
-    r"(?:待办|事项).{0,12}(?:已记下|已完成|已保存)|(?:已标为|标记为|记下了|加好了)|"
+    r"(?:已标为|标记为|记下了|加好了)|"
     r"\b(?:added|completed|saved|created|calculated|found)\b", re.I)
 
 
-def render_receipt(receipt, prior=False):
+def render_receipt(receipt, prior=False, format_result=None):
     if receipt.get("unconfirmed"):
         return "工具执行结果待确认。"
-    name, action = receipt["tool"], receipt.get("action")
-    data = receipt.get("data", {})
     if not receipt["ok"]:
-        text = f"{name} 操作未成功：{receipt['error']}"
-    elif name == "calculator":
-        text = f"计算结果：{data['value']}。"
-    elif name == "search":
-        matches = data["matches"]
-        if not matches:
-            text = "模拟搜索未找到结果，暂时无法确认。"
-        elif "city" in matches[0]:
-            match = matches[0]
-            text = f"模拟天气：{match['city']} {match['date']} {match['weather']}。"
-        else:
-            text = f"模拟周报模板：{matches[0]['template']}。"
-    elif action == "add":
-        text = f"已添加待办「{data['title']}」。"
-    elif action == "complete":
-        text = f"{'已完成' if receipt['changed'] else '已经完成'}待办「{data['title']}」。"
-    elif action == "list":
-        labels = [f"「{item['title']}」{'已完成' if item['status'] == 'done' else '未完成'}" for item in data["items"]]
-        category = {"open": "未完成待办", "done": "已完成待办"}.get(data.get("filter"), "待办")
-        text = f"{category}：" + ("、".join(labels) if labels else f"当前会话暂无{category}") + "。"
-        if data['total'] > len(labels):
-            text += f"显示前 {len(labels)} 项，共 {data['total']} 项。"
+        text = f"{receipt['tool']} 操作未成功：{receipt['error']}"
     else:
-        text = "工具执行成功。"
+        text = format_result(receipt) if format_result else None
+        if text is None:
+            data = json.dumps(receipt.get("data"), ensure_ascii=False, separators=(",", ":"))
+            text = f"{receipt['tool']} 结果：{data}"
     return f"{'历史结果：' if prior else ''}{text} [回执 {receipt['receipt_id']}]"
 
-
-def render_final(item, provided, current):
+def render_final(item, provided, current, format_result=None):
     tool_answer = bool(current or item.get("results"))
     lines = []
     seen = set()
@@ -78,14 +57,14 @@ def render_final(item, provided, current):
         if receipt_id not in provided:
             unsupported = True
         elif receipt_id not in seen:
-            lines.append(render_receipt(provided[receipt_id], prior=receipt_id not in current))
+            lines.append(render_receipt(provided[receipt_id], prior=receipt_id not in current, format_result=format_result))
             seen.add(receipt_id)
     referenced_tools = {provided[receipt_id]["tool"] for receipt_id in seen}
     for receipt_id, receipt in current.items():
         if receipt_id not in seen and (not lines or receipt.get("changed") or (
             receipt["ok"] and receipt["tool"] not in referenced_tools
         )):
-            lines.append(render_receipt(receipt))
+            lines.append(render_receipt(receipt, format_result=format_result))
             referenced_tools.add(receipt["tool"])
     if unsupported or (not lines and RESULT_CLAIM.search(item["answer"])):
         lines.append("工具执行结果待确认。")

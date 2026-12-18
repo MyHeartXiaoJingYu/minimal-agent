@@ -8,7 +8,7 @@ from uuid import uuid4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS turns (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
@@ -22,11 +22,6 @@ CREATE TABLE IF NOT EXISTS messages (
     created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS message_session ON messages(session_id, id);
-CREATE TABLE IF NOT EXISTS todos (
-    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), title TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('open','done'))
-);
-CREATE INDEX IF NOT EXISTS todo_session ON todos(session_id, status);
 CREATE TABLE IF NOT EXISTS profile_facts (
     session_id TEXT NOT NULL REFERENCES sessions(id), key TEXT NOT NULL, value TEXT NOT NULL,
     source_id INTEGER NOT NULL REFERENCES messages(id), PRIMARY KEY(session_id, key)
@@ -51,6 +46,10 @@ class SessionError(Exception):
 
 
 class LeaseError(SessionError):
+    pass
+
+
+class ToolStorageError(Exception):
     pass
 
 
@@ -186,27 +185,59 @@ class Store:
                               "WHERE t.session_id=? AND (? IS NULL OR t.id=?) ORDER BY x.seq", (session, turn, turn))
             return [dict(turn_id=row[0], event=row[1], detail=json.loads(row[2])) for row in rows]
 
-    @staticmethod
-    def pending(db, session):
-        return db.execute("SELECT title,COUNT(*) OVER () AS total FROM todos WHERE session_id=? AND status='open' "
-                          "ORDER BY rowid LIMIT 1", (session,)).fetchone()
+    def observe_response(self, session, turn, observer):
+        if observer is not None:
+            with self.connect(True) as db:
+                self.active(db, turn)
+                observer(db, session, None)
 
-    @classmethod
-    def count_response(cls, db, session, changed=False):
-        if changed or cls.pending(db, session) is None:
-            db.execute("UPDATE sessions SET stale=0 WHERE id=?", (session,))
-        else:
-            db.execute("UPDATE sessions SET stale=MIN(stale+1,3) WHERE id=?", (session,))
-
-    def finish(self, session, turn, answer, reason):
+    def reuse_tool(self, session, turn, write_key, observer):
+        if write_key is None:
+            return None
         with self.connect(True) as db:
             self.active(db, turn)
-            stale = db.execute("SELECT stale FROM sessions WHERE id=?", (session,)).fetchone()[0]
-            pending = self.pending(db, session)
-            if pending is not None and stale >= 3:
-                answer += f"\n\n待办提醒：你还有 {pending['total']} 项未完成待办，最早的一项是「{pending['title']}」。"
-            if pending is None or stale >= 3:
-                db.execute("UPDATE sessions SET stale=0 WHERE id=?", (session,))
+            saved = db.execute("SELECT receipt FROM tool_runs WHERE turn_id=? AND write_key=?",
+                               (turn, write_key)).fetchone()
+            if saved is None:
+                return None
+            receipt = dict(json.loads(saved[0]), reused=True, changed=False)
+            if observer is not None:
+                observer(db, session, receipt)
+            self.event(db, turn, "write_reused", {"receipt_id": receipt["receipt_id"], "tool": receipt["tool"]})
+            return receipt
+
+    def save_tool(self, session, turn, receipt, *, write_key, arguments, executed, started, observer,
+                  run_local=None):
+        try:
+            with self.connect(True) as db:
+                self.active(db, turn)
+                if run_local is not None:
+                    db.execute("SAVEPOINT tool_operation")
+                    try:
+                        receipt.update(run_local(db))
+                        if not receipt["ok"]:
+                            db.execute("ROLLBACK TO tool_operation")
+                    finally:
+                        db.execute("RELEASE tool_operation")
+                db.execute("INSERT INTO tool_runs VALUES(?,?,?,?)",
+                           (receipt["receipt_id"], turn, write_key if receipt["ok"] else None, encode(receipt)))
+                db.execute("INSERT INTO messages(session_id,turn_id,role,content) VALUES(?,?,'tool',?)",
+                           (session, turn, encode(receipt)))
+                if observer is not None:
+                    observer(db, session, receipt)
+                self.event(db, turn, "tool", {"tool": receipt["tool"], "arguments": arguments,
+                                              "receipt_id": receipt["receipt_id"], "ok": receipt["ok"],
+                                              "executed": executed, "error": receipt.get("error"),
+                                              "duration_ms": round((time.monotonic() - started) * 1000)})
+        except sqlite3.Error as error:
+            raise ToolStorageError from error
+        return receipt
+
+    def finish(self, session, turn, answer, reason, finalize=None):
+        with self.connect(True) as db:
+            self.active(db, turn)
+            if finalize is not None:
+                answer = finalize(db, session, answer)
             db.execute("INSERT INTO messages(session_id,turn_id,role,content) VALUES(?,?,'assistant',?)",
                        (session, turn, answer))
             self.event(db, turn, "stop", {"reason": reason})

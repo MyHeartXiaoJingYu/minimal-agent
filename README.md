@@ -1,17 +1,17 @@
 # Minimal Agent
 
-从零实现的 Python CLI Agent。使用 DeepSeek 选择工具，使用本地 SQLite 保存会话、待办、画像和 trace。Runtime、循环、工具注册、执行和上下文构建由项目自己实现。
+从零实现的 Agent Runtime，接受可替换的模型、工具注册表和应用策略。SQLite 是默认会话存储。Windows CLI 默认装配计算器、模拟搜索和待办三个笔试示例，工具组可以完整替换。
 
 ## 笔试交付
 
 本次笔试分为两部分，本仓库包含两部分的回答。
 
 - **Vibe Coding 题**。从零实现一个最小可用 Agent。本仓库的源码、运行说明和测试用于交付这一部分。 [实现报告](docs/实现报告.md)
-- **架构设计题**。`Agent Memory 架构设计.md` 是架构设计题的独立回答，涵盖记忆召回决策、核心架构、演进路线和验收。 [Agent Memory 架构设计答案](<docs/Agent Memory 架构设计.md>)
+- **架构设计题**。`Agent Memory 架构设计.md` 是第二部分的独立答卷，涵盖跨会话召回、核心架构、演进路线和验收。本仓库可运行的 CLI 使用会话内记忆。 [Agent Memory 架构设计答案](<docs/Agent Memory 架构设计.md>)
 
 ## 运行
 
-Windows 使用 `minimal-agent.cmd` 启动。需要已安装 Python 3.11+ 且 `python` 在 PATH 上，项目使用标准库。进入仓库根目录，将 `.env.example` 复制为 `.env`，选一种方式填写密钥。
+Windows 使用 `minimal-agent.cmd` 启动。需要已安装 Python 3.11+ 且 `python` 在 PATH 上。在项目根目录执行 `pip install -r requirements.txt`，将 `.env.example` 复制为 `.env`，选一种方式填写密钥。项目使用 `jsonschema` 校验工具参数。 [JSON Schema 校验说明](https://python-jsonschema.readthedocs.io/en/stable/validate/)
 
 | 提供方 | 配置 | 默认模型 |
 | --- | --- | --- |
@@ -40,17 +40,37 @@ $session = .\minimal-agent.cmd new "天气待办"
 ## 系统设计
 
 ```text
-CLI → SQLite 会话队列 → Runtime → LLM
-                         ↕
-                工具注册表和执行回执
-                         ↓
-                 回复、提醒与 trace
+Windows CLI → 示例组装层 → Runtime → 模型接口
+                            ↕
+                   工具注册表和执行回执
+                            ↕
+                     SQLite 会话适配器
 ```
 
-- **运行循环。** LLM 从 Schema 选择 `calculator`、Mock `search` 或 `todo`，也可以直接回答。Runtime 校验参数，执行工具并把回执交回模型。每轮最多 6 次模型请求、5 次工具执行，第 6 次只允许最终回复。trace 中的 `decision_summary` 是模型给出的一句可见决策说明，可与工具回执和停止原因一起核对。
-- **回执。** 工具结果由 Runtime 按回执渲染，例如「已添加待办『带伞』 [回执 …]」。缺少可靠回执时显示「待确认」。已有失败回执按失败展示。
-- **会话。** 同一会话的轮次先进入 SQLite 队列，取得执行权后重新读取最近已提交的状态。进程内使用 `asyncio.Lock`。同轮重复写入复用原回执。`--user` 是同一台电脑上的本地会话命名空间，运行账户及其能读取的 SQLite 文件构成访问边界。
-- **提醒。** 有未完成待办时，每 3 次收到模型响应且没有更新待办，就在当轮回复末尾提醒一次。已成功更新待办或已经展示提醒后重新计数。超时不计入提醒。
+- **通用循环。** LLM 从本次注册的 Schema 选工具，或直接回答。Runtime 校验参数、分发调用、把回执交回模型并控制循环上限。每轮最多 6 次模型请求、5 次工具执行。trace 中的 `decision_summary` 是模型给出的一句可见决策说明。
+- **通用回执和写入策略。** 成功回执默认显示结构化数据，工具可注册自己的显示函数。声明写入的工具需要提供授权规则；同轮相同的标准化参数复用原回执。SQLite 事务工具可以原子提交本地写入和回执。对外部写入，工具可使用 `context.operation_key` 作为服务端幂等键。
+- **通用会话。** 同一会话的轮次进入 SQLite 队列，取得执行权后重新读取已提交的状态。进程内使用 `asyncio.Lock`。`--user` 划分本地会话，文件访问由本地账户权限控制。
+- **示例层。** `agent/examples.py` 装配计算器、模拟搜索、待办、业务提示及待办表。待办三次提醒通过响应和收尾回调实现。只有示例启用这些回调时，运行才产生待办提醒。
+
+## 更换工具组
+
+用空的 `Registry` 注册自己的工具，再传给 `Runtime`。普通工具的处理函数接收 `arguments` 和 `ToolContext`，支持同步或异步实现。
+
+```python
+from agent.runtime import Runtime
+from agent.tools import Registry, Tool, object_schema
+
+tools = Registry()
+tools.register(Tool(
+    "word_count",
+    "统计文本词数",
+    object_schema({"text": {"type": "string"}}),
+    lambda args, ctx: {"words": len(args["text"].split())},
+))
+runtime = Runtime(store, model, tools)
+```
+
+`store` 可使用 `agent.storage.Store`，`model` 提供异步 `complete(messages)` 并遵守约定的 JSON 协议。测试中的 [完整替换示例](tests/test_generic_runtime.py) 还注册了数组排序和事务便签写入，验证同一个核心可以完全换掉默认工具组。
 
 ## Memory 何时召回，放在哪里
 
@@ -58,7 +78,7 @@ CLI → SQLite 会话队列 → Runtime → LLM
 
 组装 Context 时，先保留系统指令、工具 Schema、当前输入、关键工具回执和最近 2 个完整轮次。召回结果放在独立的 `history_evidence` 区，画像线索放在 `profile_clues` 区，旧对话的简短摘录放在 `older_summary` 区。三个区共享剩余预算。命中近期窗口的消息去重，召回不会覆盖近期窗口。必需内容超限时给出提示。
 
-可以在同一个会话中先说「周报截止时间是周五下午三点」，再说「我把周报叫作小结」。多聊几轮后问「之前说的小结什么时候交」，在 trace 里查看 `memory` 事件及命中的消息 ID。当前待办状态仍通过 `todo.list` 获取。
+在默认示例中，可以在同一个会话先说「周报截止时间是周五下午三点」，再说「我把周报叫作小结」。多聊几轮后问「之前说的小结什么时候交」，在 trace 里查看 `memory` 事件及命中的消息 ID。示例中的当前待办状态由 `todo.list` 提供。
 
 ## 测试与提交
 
@@ -67,7 +87,7 @@ python -X utf8 -m unittest discover -v
 python -X utf8 -m tests.live_acceptance --run
 ```
 
-第一条使用假模型和临时 SQLite 数据库。第二条使用本地配置向真实服务发送合成测试数据，需有可用额度。真实服务不可用时，脚本报告阻塞。
+第一条使用假模型和临时 SQLite 数据库。第二条使用本地配置向真实服务发送合成测试数据，需有可用额度。真实服务不可用时，脚本报告阻塞。已验证 **45 项本地测试、7 组 DeepSeek 端到端用例**，其中包括完整替换工具组。 [测试结果](docs/测试验收.md#13-验收结果)
 
 公开提交包含源码、测试、示例配置和文档。实际 `.env`、SQLite 数据库、运行日志和缓存由 `.gitignore` 排除。提交前用 `git status --short` 和 `git diff --cached --name-only` 核对文件清单。
 
